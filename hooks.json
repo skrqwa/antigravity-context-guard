@@ -1,0 +1,19 @@
+{
+  "context-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/context-guard.mjs",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/context-guard.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

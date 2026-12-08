@@ -1,0 +1,17 @@
+{
+  "name": "context-guard",
+  "displayName": "Context Guard · 上下文预警",
+  "version": "1.0.0",
+  "description": "零模型额度消耗的 Antigravity 上下文阶梯预警与 80% 软手刹插件：60%/70%/80% 进度条警示框 + Windows/macOS 原生进度条桌面通知与提示音，80% 自动拦截一次并复制 /compact 到剪贴板，/compact 后自动重置。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "老坛Lab",
+    "url": "https://github.com/skrqwa"
+  },
+  "repository": "https://github.com/skrqwa/antigravity-context-guard",
+  "suggestedPrompts": [
+    "帮我检查当前上下文占用并决定是否需要 /compact",
+    "我想调整 Context Guard 的预警阈值或关闭 80% 软手刹",
+    "用 /compact 压缩当前对话并保留关键结论"
+  ]
+}
