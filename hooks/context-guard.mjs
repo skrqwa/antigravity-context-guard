@@ -305,8 +305,9 @@ async function main() {
   const limit = resolveContextLimit(model);
   const ratio = stats.latestTokens / limit;
   const pct = Math.round(ratio * 100);
-  const usedText = `${formatK(stats.latestTokens)} / ${formatK(limit)}`;
+  const usedText = `${formatK(stats.latestTokens)}/${formatK(limit)}`;
   const bar = renderBar(ratio);
+  const DIVIDER = '━━━━━━━━━━━━━━';
 
   const state = loadState();
   const prev = state[convId] || {};
@@ -367,24 +368,24 @@ async function main() {
       sendDesktopNotification({
         title: `🛑 Antigravity 已拉手刹（${pct}%）`,
         body: copied
-          ? '本次发送已零额度拦截，/compact 已复制，直接 Ctrl+V 回车即可压缩；再发一次自动放行。'
-          : '本次发送已零额度拦截，建议先发 /compact 压缩；再发一次自动放行。',
+          ? '已自动复制 /compact，直接粘贴发送即可压缩（再发一次自动放行）'
+          : '本次发送已零额度拦截，建议先发 /compact 压缩（再发一次自动放行）',
         ratio,
         pct,
         usedText,
         persistent: true,
       });
 
-      const copyLine = copied
-        ? '👉 本次发送已临时拦截（0 额度消耗），已自动复制 /compact，直接 Ctrl+V 回车即可压缩！'
-        : '👉 本次发送已临时拦截（0 额度消耗），建议先发 /compact 压缩！';
-
       const brakeMsg = [
-        '══════════════════════════════════════',
-        `🛑 ${Math.round(BRAKE_THRESHOLD * 100)}% 软手刹已触发：当前 ${pct}%  ${bar}  ${usedText}`,
-        copyLine,
-        '💡 若确认要继续发，直接再发一次即可自动放行。',
-        '══════════════════════════════════════',
+        DIVIDER,
+        `🛑 已触发 ${Math.round(BRAKE_THRESHOLD * 100)}% 软手刹`,
+        `${bar} ${usedText}`,
+        '本次已拦截（0 额度消耗）',
+        ...(copied
+          ? ['📋 已自动复制 /compact', '👉 直接粘贴发送即可压缩']
+          : ['👉 建议立即发送 /compact']),
+        '💡 确认继续请再发一次',
+        DIVIDER,
       ].join('\n');
 
       process.stdout.write(
@@ -422,30 +423,52 @@ async function main() {
     const extras = [];
     if (stats.subagentCalls >= 8) extras.push(`子代理 ${stats.subagentCalls} 次`);
     if (artifactCount >= 20) extras.push(`附件 ${artifactCount} 个`);
-    const extraText = extras.length ? `（${extras.join(' · ')}）` : '';
 
-    const tierPct = Math.round(crossedThreshold * 100);
-    let header;
-    let tip;
+    const isRedline = crossedThreshold >= 0.80;
+    const copied = isRedline && !isCli ? copyCompactToClipboard() : false;
+
+    let lines;
+    let notifyBody;
     if (crossedThreshold <= 0.60) {
-      header = `⚡ 上下文预警：${pct}%  ${bar}  ${usedText}${extraText}`;
-      tip = '👉 建议现在发 /compact 压缩，或新开对话省额度';
+      lines = [
+        DIVIDER,
+        `⚡ 上下文预警 ${pct}%`,
+        `${bar} ${usedText}`,
+        ...extras,
+        '👉 建议发送 /compact 压缩',
+        '或新开对话省额度',
+        DIVIDER,
+      ];
+      notifyBody = '建议发送 /compact 压缩，或新开对话省额度';
     } else if (crossedThreshold < 0.80) {
-      header = `⚠️ 上下文偏高（已过 ${tierPct}%）：${pct}%  ${bar}  ${usedText}${extraText}`;
-      tip = '👉 建议立即发 /compact 释放上下文，避免变笨与高耗 token';
+      lines = [
+        DIVIDER,
+        `⚠️ 上下文偏高 ${pct}%`,
+        `${bar} ${usedText}`,
+        ...extras,
+        '👉 建议尽快发送 /compact',
+        '避免变笨或高耗额度',
+        DIVIDER,
+      ];
+      notifyBody = '建议尽快发送 /compact，避免变笨或高耗额度';
     } else {
-      header = `🚨 上下文已红线（${tierPct}% 线）：${pct}%  ${bar}  ${usedText}${extraText}`;
-      tip = BRAKE_ENABLED
-        ? '👉 请立即发 /compact 压缩（下次发送普通消息将触发 80% 软手刹）'
-        : '👉 已接近上限，强烈建议立即发 /compact 压缩';
+      lines = [
+        DIVIDER,
+        `🚨 上下文已达红线 ${pct}%`,
+        `${bar} ${usedText}`,
+        ...extras,
+        ...(copied
+          ? ['📋 已自动复制 /compact', '👉 直接粘贴发送即可压缩']
+          : ['👉 建议立即发送 /compact']),
+        ...(BRAKE_ENABLED ? ['（下条消息将触发软手刹）'] : []),
+        DIVIDER,
+      ];
+      notifyBody = copied
+        ? '已自动复制 /compact，直接粘贴发送即可压缩'
+        : '建议立即发送 /compact 压缩';
     }
 
-    const msg = [
-      '══════════════════════════════════════',
-      header,
-      tip,
-      '══════════════════════════════════════',
-    ].join('\n');
+    const msg = lines.join('\n');
 
     state[convId] = {
       cycle: stats.compactionCycles,
@@ -458,12 +481,12 @@ async function main() {
 
     if (!isCli) {
       sendDesktopNotification({
-        title: crossedThreshold >= 0.80 ? `🚨 Antigravity 上下文红线（${pct}%）` : `⚡ Antigravity 上下文提醒（${pct}%）`,
-        body: tip.replace(/^👉\s*/, ''),
+        title: isRedline ? `🚨 Antigravity 上下文红线（${pct}%）` : `⚡ Antigravity 上下文提醒（${pct}%）`,
+        body: notifyBody,
         ratio,
         pct,
         usedText,
-        persistent: crossedThreshold >= 0.80,
+        persistent: isRedline,
       });
     }
 
