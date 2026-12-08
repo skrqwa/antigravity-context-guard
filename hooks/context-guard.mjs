@@ -307,7 +307,6 @@ async function main() {
   const pct = Math.round(ratio * 100);
   const usedText = `${formatK(stats.latestTokens)}/${formatK(limit)}`;
   const bar = renderBar(ratio);
-  const DIVIDER = '━━━━━━━━━━━━━━';
 
   const state = loadState();
   const prev = state[convId] || {};
@@ -376,16 +375,14 @@ async function main() {
         persistent: true,
       });
 
+      const firstLine = copied
+        ? `🛑 ${pct}% 已拦！粘贴发 /compact`
+        : `🛑 ${pct}% 已拦！请发 /compact`;
       const brakeMsg = [
-        DIVIDER,
-        `🛑 已触发 ${Math.round(BRAKE_THRESHOLD * 100)}% 软手刹`,
-        `${bar} ${usedText}`,
-        '本次已拦截（0 额度消耗）',
-        ...(copied
-          ? ['📋 已自动复制 /compact', '👉 直接粘贴发送即可压缩']
-          : ['👉 建议立即发送 /compact']),
-        '💡 确认继续请再发一次',
-        DIVIDER,
+        firstLine,
+        `${bar} ${usedText}（0 额度拦截）`,
+        copied ? '📋 已自动复制 /compact，直接粘贴发送即压缩' : '👉 建议立即发送 /compact 压缩',
+        '💡 确认继续发送请再发一次',
       ].join('\n');
 
       process.stdout.write(
@@ -431,37 +428,27 @@ async function main() {
     let notifyBody;
     if (crossedThreshold <= 0.60) {
       lines = [
-        DIVIDER,
-        `⚡ 上下文预警 ${pct}%`,
+        `⚡ 上下文 ${pct}%，建议 /compact`,
         `${bar} ${usedText}`,
         ...extras,
-        '👉 建议发送 /compact 压缩',
-        '或新开对话省额度',
-        DIVIDER,
+        '也可新开对话省额度',
       ];
       notifyBody = '建议发送 /compact 压缩，或新开对话省额度';
     } else if (crossedThreshold < 0.80) {
       lines = [
-        DIVIDER,
-        `⚠️ 上下文偏高 ${pct}%`,
+        `⚠️ 上下文 ${pct}%，尽快 /compact`,
         `${bar} ${usedText}`,
         ...extras,
-        '👉 建议尽快发送 /compact',
         '避免变笨或高耗额度',
-        DIVIDER,
       ];
       notifyBody = '建议尽快发送 /compact，避免变笨或高耗额度';
     } else {
       lines = [
-        DIVIDER,
-        `🚨 上下文已达红线 ${pct}%`,
+        copied ? `🚨 上下文 ${pct}%！粘贴发 /compact` : `🚨 上下文 ${pct}%！立即 /compact`,
         `${bar} ${usedText}`,
         ...extras,
-        ...(copied
-          ? ['📋 已自动复制 /compact', '👉 直接粘贴发送即可压缩']
-          : ['👉 建议立即发送 /compact']),
-        ...(BRAKE_ENABLED ? ['（下条消息将触发软手刹）'] : []),
-        DIVIDER,
+        copied ? '📋 已自动复制 /compact，直接粘贴发送' : '👉 建议立即发送 /compact 压缩',
+        ...(BRAKE_ENABLED ? ['下条普通消息将触发 80% 软手刹'] : []),
       ];
       notifyBody = copied
         ? '已自动复制 /compact，直接粘贴发送即可压缩'
