@@ -3,7 +3,8 @@
  * Antigravity Context Guard Hook (PreInvocation + PostInvocation)
  * - Zero extra model tokens / turns.
  * - Reads latest PLANNER_RESPONSE token usage from transcriptPath.
- * - PostInvocation: tiered alerts (60% / 70% / 80%) with visual bar + native desktop notification & sound.
+ * - PostInvocation: reminds on every turn once usage >= 65% (upgrades to redline at >= 80%)
+ *   with visual bar + native desktop notification & sound.
  * - PreInvocation: 80% one-shot soft brake (zero-token terminate) + copies `/compact` to clipboard;
  *   resending once bypasses the brake in the same compaction cycle, and `/compact` re-arms automatically.
  * - CLI non-interactive runs (`antigravity-cli`) skip soft brake/clipboard/toast and use plain `systemMessage`.
@@ -24,7 +25,7 @@ function parseThresholds() {
       .sort((a, b) => a - b);
     if (parsed.length) return parsed;
   }
-  return [0.60, 0.70, 0.80];
+  return [0.65, 0.80];
 }
 
 function isFlagEnabled(envVal, defaultVal) {
@@ -39,7 +40,8 @@ function resolveBrakeThreshold(thresholds) {
 }
 
 const THRESHOLDS = parseThresholds();
-const RESET_RATIO = Math.max(0.20, THRESHOLDS[0] - 0.15);
+const REMIND_THRESHOLD = THRESHOLDS[0];
+const RESET_RATIO = Math.max(0.20, REMIND_THRESHOLD - 0.15);
 const BRAKE_ENABLED = isFlagEnabled(process.env.CONTEXT_GUARD_BRAKE, true);
 const BRAKE_THRESHOLD = resolveBrakeThreshold(THRESHOLDS);
 const AUTO_COPY_ENABLED = isFlagEnabled(process.env.CONTEXT_GUARD_AUTO_COPY, true);
@@ -331,11 +333,15 @@ async function main() {
   let cycle = prevCycle;
   let lastWarnedThreshold = initialLastWarned;
   let brakedCycle = typeof prev.brakedCycle === 'number' ? prev.brakedCycle : -1;
+  let lastRemindedTurn = typeof prev.lastRemindedTurn === 'string' ? prev.lastRemindedTurn : '';
+  let lastRemindedLevel = typeof prev.lastRemindedLevel === 'number' ? prev.lastRemindedLevel : 0;
 
   // Re-arm alerts and soft brake if a new compaction cycle started OR tokens dropped below RESET_RATIO
   if (stats.compactionCycles > prevCycle || ratio < RESET_RATIO) {
     lastWarnedThreshold = 0;
     brakedCycle = -1;
+    lastRemindedTurn = '';
+    lastRemindedLevel = 0;
     cycle = stats.compactionCycles;
   }
 
@@ -359,6 +365,8 @@ async function main() {
         cycle,
         lastWarnedThreshold,
         brakedCycle: stats.compactionCycles,
+        lastRemindedTurn,
+        lastRemindedLevel,
         lastPct: pct,
         updatedAt: Date.now(),
       };
@@ -394,11 +402,19 @@ async function main() {
       return;
     }
 
-    if (cycle !== prevCycle || lastWarnedThreshold !== initialLastWarned || brakedCycle !== prev.brakedCycle) {
+    if (
+      cycle !== prevCycle ||
+      lastWarnedThreshold !== initialLastWarned ||
+      brakedCycle !== prev.brakedCycle ||
+      lastRemindedTurn !== (prev.lastRemindedTurn || '') ||
+      lastRemindedLevel !== (prev.lastRemindedLevel || 0)
+    ) {
       state[convId] = {
         cycle,
         lastWarnedThreshold,
         brakedCycle,
+        lastRemindedTurn,
+        lastRemindedLevel,
         lastPct: pct,
         updatedAt: Date.now(),
       };
@@ -409,92 +425,106 @@ async function main() {
     return;
   }
 
-  // Event B: PostInvocation — tiered visual bar alert + desktop toast (non-blocking)
-  let crossedThreshold = 0;
-  for (const t of THRESHOLDS) {
-    if (t <= ratio) crossedThreshold = t;
+  // Event B: PostInvocation — remind on every turn once usage >= REMIND_THRESHOLD (65%),
+  // deduplicated within the same turn's internal tool loop unless crossing into redline (>= 80%).
+  if (ratio >= REMIND_THRESHOLD) {
+    const isRedline = ratio >= BRAKE_THRESHOLD;
+    const currentLevel = isRedline ? 2 : 1;
+    const turnId =
+      payload.initialNumSteps !== undefined
+        ? `steps:${payload.initialNumSteps}`
+        : payload.invocationNum !== undefined
+          ? `inv:${payload.invocationNum}`
+          : `at:${Date.now()}`;
+
+    const shouldRemind = turnId !== lastRemindedTurn || currentLevel > lastRemindedLevel;
+
+    if (shouldRemind) {
+      const artifactCount = countArtifacts(payload.artifactDirectoryPath);
+      const extras = [];
+      if (stats.subagentCalls >= 8) extras.push(`子代理 ${stats.subagentCalls} 次`);
+      if (artifactCount >= 20) extras.push(`附件 ${artifactCount} 个`);
+
+      const firstRedlineHit = isRedline && lastWarnedThreshold < BRAKE_THRESHOLD;
+      const copied = firstRedlineHit && !isCli ? copyCompactToClipboard() : false;
+
+      let lines;
+      let notifyBody;
+      if (!isRedline) {
+        lines = [
+          `⚠️ 上下文 ${pct}%，建议 /compact`,
+          `${bar} ${usedText}`,
+          ...extras,
+          BRAKE_ENABLED
+            ? '已超 65% 每轮提醒，80% 将触发软手刹'
+            : '已超 65% 每轮提醒，避免变笨或高耗额度',
+        ];
+        notifyBody = '已超 65%，建议尽快发送 /compact 压缩或新开对话';
+      } else {
+        const brakePending = BRAKE_ENABLED && brakedCycle !== stats.compactionCycles;
+        lines = [
+          copied ? `🚨 上下文 ${pct}%！粘贴发 /compact` : `🚨 上下文 ${pct}%！立即 /compact`,
+          `${bar} ${usedText}`,
+          ...extras,
+          copied ? '📋 已自动复制 /compact，直接粘贴发送' : '👉 建议立即发送 /compact 压缩',
+          ...(brakePending ? ['下条普通消息将触发 80% 软手刹'] : []),
+        ];
+        notifyBody = copied
+          ? '已自动复制 /compact，直接粘贴发送即可压缩'
+          : '已达 80% 红线，建议立即发送 /compact 压缩';
+      }
+
+      const msg = lines.join('\n');
+
+      state[convId] = {
+        cycle: stats.compactionCycles,
+        lastWarnedThreshold: Math.max(lastWarnedThreshold, isRedline ? BRAKE_THRESHOLD : REMIND_THRESHOLD),
+        brakedCycle,
+        lastRemindedTurn: turnId,
+        lastRemindedLevel: currentLevel,
+        lastPct: pct,
+        updatedAt: Date.now(),
+      };
+      saveState(state);
+
+      if (!isCli) {
+        sendDesktopNotification({
+          title: isRedline ? `🚨 Antigravity 上下文红线（${pct}%）` : `⚠️ Antigravity 上下文提醒（${pct}%）`,
+          body: notifyBody,
+          ratio,
+          pct,
+          usedText,
+          persistent: isRedline,
+        });
+      }
+
+      const step = isCli
+        ? { systemMessage: { systemMessage: msg } }
+        : { errorMessage: { userMessage: msg } };
+
+      process.stdout.write(
+        JSON.stringify({
+          injectSteps: [step],
+          terminationBehavior: '',
+        })
+      );
+      return;
+    }
   }
 
-  if (crossedThreshold > lastWarnedThreshold) {
-    const artifactCount = countArtifacts(payload.artifactDirectoryPath);
-    const extras = [];
-    if (stats.subagentCalls >= 8) extras.push(`子代理 ${stats.subagentCalls} 次`);
-    if (artifactCount >= 20) extras.push(`附件 ${artifactCount} 个`);
-
-    const isRedline = crossedThreshold >= 0.80;
-    const copied = isRedline && !isCli ? copyCompactToClipboard() : false;
-
-    let lines;
-    let notifyBody;
-    if (crossedThreshold <= 0.60) {
-      lines = [
-        `⚡ 上下文 ${pct}%，建议 /compact`,
-        `${bar} ${usedText}`,
-        ...extras,
-        '也可新开对话省额度',
-      ];
-      notifyBody = '建议发送 /compact 压缩，或新开对话省额度';
-    } else if (crossedThreshold < 0.80) {
-      lines = [
-        `⚠️ 上下文 ${pct}%，尽快 /compact`,
-        `${bar} ${usedText}`,
-        ...extras,
-        '避免变笨或高耗额度',
-      ];
-      notifyBody = '建议尽快发送 /compact，避免变笨或高耗额度';
-    } else {
-      lines = [
-        copied ? `🚨 上下文 ${pct}%！粘贴发 /compact` : `🚨 上下文 ${pct}%！立即 /compact`,
-        `${bar} ${usedText}`,
-        ...extras,
-        copied ? '📋 已自动复制 /compact，直接粘贴发送' : '👉 建议立即发送 /compact 压缩',
-        ...(BRAKE_ENABLED ? ['下条普通消息将触发 80% 软手刹'] : []),
-      ];
-      notifyBody = copied
-        ? '已自动复制 /compact，直接粘贴发送即可压缩'
-        : '建议立即发送 /compact 压缩';
-    }
-
-    const msg = lines.join('\n');
-
-    state[convId] = {
-      cycle: stats.compactionCycles,
-      lastWarnedThreshold: crossedThreshold,
-      brakedCycle,
-      lastPct: pct,
-      updatedAt: Date.now(),
-    };
-    saveState(state);
-
-    if (!isCli) {
-      sendDesktopNotification({
-        title: isRedline ? `🚨 Antigravity 上下文红线（${pct}%）` : `⚡ Antigravity 上下文提醒（${pct}%）`,
-        body: notifyBody,
-        ratio,
-        pct,
-        usedText,
-        persistent: isRedline,
-      });
-    }
-
-    const step = isCli
-      ? { systemMessage: { systemMessage: msg } }
-      : { errorMessage: { userMessage: msg } };
-
-    process.stdout.write(
-      JSON.stringify({
-        injectSteps: [step],
-        terminationBehavior: '',
-      })
-    );
-    return;
-  }
-
-  if (cycle !== prevCycle || lastWarnedThreshold !== initialLastWarned || brakedCycle !== prev.brakedCycle) {
+  if (
+    cycle !== prevCycle ||
+    lastWarnedThreshold !== initialLastWarned ||
+    brakedCycle !== prev.brakedCycle ||
+    lastRemindedTurn !== (prev.lastRemindedTurn || '') ||
+    lastRemindedLevel !== (prev.lastRemindedLevel || 0)
+  ) {
     state[convId] = {
       cycle,
       lastWarnedThreshold,
       brakedCycle,
+      lastRemindedTurn,
+      lastRemindedLevel,
       lastPct: pct,
       updatedAt: Date.now(),
     };
